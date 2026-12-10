@@ -1,75 +1,118 @@
 # Microservizio: `mar-serial-bridge`
 
-**Hardware Abstraction Layer & Watchdog Heartbeat Manager**  
-*Parte dell'architettura a microservizi M.A.R. (Multi-legged Autonomous Robot)*
+**Hardware Abstraction Layer** tra MQTT e gli Arduino (moto + ultrasuoni opzionale), più lettura IMU I2C.
+
+Traduce `mar/control/motion` / `mar/safety/estop` in frame `CMD:*` USB e pubblica telemetria hardware sul bus MQTT.  
+Specifica di sistema: [`../ARCHITECTURE.md`](../ARCHITECTURE.md). Firmware: [`../mar-firmware/README.md`](../mar-firmware/README.md).
 
 ---
 
-## Ruolo nell'Architettura a Microservizi
+## Ruolo
 
-`mar-serial-bridge` funge da **ponte hardware deterministico** tra il bus di comunicazione ad alto livello (MQTT / WebSockets su Raspberry Pi 5) e il microcontrollore fisico che muove le zampe (`mar-firmware`).
-
-Le sue responsabilità architetturali sono:
-1. **Isolamento della Seriale Hardware**:
-   - Gestisce la porta USB `/dev/ttyACM*` o `/dev/ttyUSB*` in modo thread-safe.
-   - Gestisce la riconnessione automatica in caso di disconnessione del cavo o reset della scheda.
-2. **Generatore di Heartbeat (Safety Loop)**:
-   - Invia periodicamente un pacchetto di keep-alive (`CMD:PING`) ogni 200 ms ad Arduino.
-   - Garantisce che il watchdog del firmware non scatti finché il sistema software RPi è operativo.
-3. **Decodifica e Pubblicazione Telemetria**:
-   - Riceve le stringhe di stato e telemetria (`TLM:...`, ultrasuoni, correnti, batterie) da Arduino.
-   - Le pubblica in formato JSON strutturato sul topic MQTT `mar/hardware/telemetry`.
-4. **Instradamento Prioritario dei Comandi di Moto**:
-   - Sottoscrive il topic `mar/control/motion` (proveniente da `mar-decision-engine` o dall'operatore).
-   - Sottoscrive con priorità assoluta `mar/safety/estop`, arrestando istantaneamente i motori.
-5. **Acquisizione IMU (GY-521 / MPU-6050)**:
-   - Legge il burst di 14 byte (accelerometro + giroscopio) dal bus I2C (`/dev/i2c-1`, indirizzo `0x68`).
-   - Pubblica i valori grezzi su `mar/imu/raw`: la conversione in unità fisiche, la calibrazione dei bias e il filtro di Kalman restano nel `mar-decision-engine`, che è il proprietario della fusione sensoriale.
+1. Apre la seriale verso il firmware motion (`mar-firmware`) a **115200** baud.
+2. Invia heartbeat `CMD:PING` ogni **0.2 s** (watchdog MCU ~1 s).
+3. Traduce comandi MQTT in linee seriali.
+4. Pubblica telemetria hardware e, se presente, range ultrasuoni.
+5. Legge **MPU-6050** su I2C bus 1 address `0x68` a 100 Hz → `mar/imu/raw`.
+6. Autodetect dual-Arduino tramite `port_roles.py`.
 
 ---
 
-## Interfacce e Topic MQTT
+## Dual Arduino / `port_roles`
 
-| Canale / Topic | Direzione | Formato Payload | Descrizione |
-| :--- | :--- | :--- | :--- |
-| `mar/control/motion` | In ingresso (Sub) | `{"cmd": "FORWARD", "param": 60}` | Comando di movimento |
-| `mar/safety/estop` | In ingresso (Sub) | `{"reason": "OPERATOR"}` | Arresto immediato prioritario |
-| `mar/hardware/telemetry` | In uscita (Pub) | `{"timestamp": ..., "batt": "11.8", "status": "OK"}` | Telemetria hardware per la dashboard |
-| `mar/imu/raw` | In uscita (Pub) | `{"timestamp": ..., "gyro": [gx, gy, gz], "acc": [ax, ay, az], "gyro_scale": 131.0, "accel_scale": 16384.0}` | Campioni IMU grezzi (100 Hz) per il Decision Engine |
-| `mar/imu/status` | In uscita (Pub) | `{"timestamp": ..., "available": true, "reason": "MPU-6050 attiva"}` | Disponibilità del sensore IMU |
-| Seriale USB (`/dev/tty*`) | Bidirezionale | ASCII 115200 baud (`CMD:...` / `TLM:...`) | Collegamento con `mar-firmware` |
-| I2C (`/dev/i2c-1`) | In ingresso | MPU-6050 @ `0x68` | Bus del sensore inerziale |
+`port_roles.py` sonda `/dev/ttyACM*` e `/dev/ttyUSB*`, classifica le porte in base ai banner e riassegna periodicamente (rescans ~10 s).
+
+| Ruolo | Banner tipici |
+| :--- | :--- |
+| `motion` | `MAR_STEREO_CONTROLLER`, `ARDUINO_READY` |
+| `ultrasonic` | `MAR_US_READY` |
+
+`SERIAL_PORT` / `ULTRASONIC_PORT` sono preferenze, ma il ruolo viene verificato.  
+Sketch US di riferimento: [`../local/ultrasonic_makeblock_a2/`](../local/ultrasonic_makeblock_a2/).
+
+Output US tipici: `US:{cm}`, `TLM:US={cm}`, `PONG` su `P`. No-echo ≈ **400 cm** (valori ≥390 cm ignorati dal world model).
 
 ---
 
-## Struttura del Repository
+## Mapping MQTT → seriale
+
+| Ingresso MQTT | Uscita seriale tipica |
+| :--- | :--- |
+| `mar/control/motion` `{cmd:"FORWARD", param:"50"}` | `CMD:FORWARD,50` |
+| `cmd:"STOP"` / ESTOP | `CMD:STOP` |
+| `STOP_TERRA` | `CMD:STOP_TERRA` |
+| `TURN_L` / `TURN_R` | `CMD:TURN_L` / `CMD:TURN_R` |
+| Alias italiani | `AVANTI`, `GIRA_SX`, … se presenti nel payload |
+
+`mar/safety/estop` → stop immediato sulla seriale motion.
+
+Heartbeat indipendente: `CMD:PING` @ `1/HEARTBEAT_SEC` (default 5 Hz).
+
+---
+
+## Topic MQTT
+
+| Topic | Dir | Contenuto |
+| :--- | :--- | :--- |
+| `mar/control/motion` | sub | Comandi da decision-engine / gateway |
+| `mar/safety/estop` | sub | Arresto immediato (QoS tipico 2) |
+| `mar/imu/raw` | pub | gyro/acc, rate_hz, source `mpu6050` |
+| `mar/imu/status` | pub | available / reason |
+| `mar/ultrasonic/range` | pub | `us_cm`, `source`, `simulated`, `echo` |
+| `mar/hardware/telemetry` | pub | TLM firmware / batt / US echo |
+| `mar/hardware/status` | pub | porte, connected flags, port_roles (~1 Hz) |
+
+Forme JSON: [`../ARCHITECTURE.md` §7](../ARCHITECTURE.md).
+
+---
+
+## Variabili d’ambiente
+
+| Env | Default codice | Note |
+| :--- | :--- | :--- |
+| `MQTT_BROKER` / `MQTT_PORT` | `localhost` / `1883` | |
+| `SERIAL_PORT` | `/dev/ttyACM0` | Preferenza motion |
+| `SERIAL_BAUD` | `115200` | |
+| `HEARTBEAT_SEC` | `0.2` | |
+| `IMU_ENABLED` | `true` | |
+| `IMU_I2C_BUS` | `1` | |
+| `IMU_ADDRESS` | `0x68` | |
+| `IMU_RATE_HZ` | `100` | |
+| `ULTRASONIC_ENABLED` | `true` | |
+| `ULTRASONIC_AUTO_FALLBACK` | `false` | **compose: `true`** |
+| `PORT_RESCAN_S` | `10` | |
+
+---
+
+## Struttura
 
 ```text
 mar-serial-bridge/
-├── README.md              # Questo documento
-├── requirements.txt       # pyserial, paho-mqtt, smbus2
-├── serial_driver.py       # Driver I/O seriale thread-safe e auto-discovery
-├── imu_driver.py          # Driver I2C MPU-6050 (lettura raw, riconnessione automatica)
-└── main.py                # Demone del microservizio con loop heartbeat, IMU e client MQTT
+├── main.py
+├── serial_driver.py
+├── imu_driver.py
+├── ultrasonic_driver.py
+├── port_roles.py
+├── requirements.txt
+├── Dockerfile
+└── README.md
 ```
 
 ---
 
-## Avvio del Microservizio
+## Avvio
 
-### 1. Installazione Dipendenze
 ```bash
 pip install -r requirements.txt
+MQTT_BROKER=localhost python main.py
 ```
 
-### 2. Esecuzione
+In Compose/K8s il pod è `privileged` con mount `/dev`.
+
+### Verifica
+
 ```bash
-# Esecuzione standard (con broker locale)
-python main.py
-
-# Personalizzazione porte via variabili d'ambiente
-SERIAL_PORT=/dev/ttyACM0 SERIAL_BAUD=115200 MQTT_BROKER=127.0.0.1 python main.py
-
-# Configurazione IMU (GY-521 / MPU-6050 su I2C)
-IMU_ENABLED=true IMU_I2C_BUS=1 IMU_ADDRESS=0x68 IMU_RATE_HZ=100 python main.py
+mosquitto_sub -t 'mar/hardware/status' -v
+mosquitto_sub -t 'mar/imu/raw' -v
+# deve comparire motion_connected=true e banner MAR_STEREO_CONTROLLER lato MCU
 ```
